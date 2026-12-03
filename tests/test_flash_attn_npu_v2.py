@@ -1089,6 +1089,11 @@ varlen_cases = [
     (torch.float16, 5, 5, 1, 777, 888, 128, False, -1, -1, 0.0, 0, 128, 0.2, False),
     (torch.float16, 5, 5, 1, 512, 512, 128, True, -1, -1, 30.0, 0, 128, 0.5, False),
     (torch.bfloat16, 3, 1, 1, 512, 1024, 128, True, 512, 0, 0.0, 0, 128, 0.3, False),
+    # Exact prefixes exercise both AIV row halves and the 128-column mask boundary.
+    pytest.param(torch.bfloat16, 5, 8, 2, (1, 3, 127, 128, 129), (1, 3, 127, 128, 129),
+                 128, True, -1, -1, 0.0, 0, 128, 0.1, False, id="dropout-opt-causal-gqa-tails"),
+    pytest.param(torch.float16, 4, 8, 2, (1, 3, 9, 129), (127, 129, 257, 128),
+                 128, False, -1, -1, 0.0, 0, 128, 0.5, False, id="dropout-opt-cross-gqa-tails"),
     # ALiBi cases
     (torch.bfloat16, 3, 1, 1, 512, 1024, 128, True, -1, -1, 0.0, 0, 128, 0.0, True),
     (torch.float16, 3, 5, 1, 512, 512, 128, True, -1, -1, 0.0, 0, 128, 0.0, True),
@@ -1151,7 +1156,10 @@ def test_fa_varlen_ops(
     dropout_p,
     use_alibi,
 ):
-    seqlens_q, seqlens_k = make_varlen_seqlens(batch_size, q_seqlen, kv_seqlen)
+    if isinstance(q_seqlen, tuple):
+        seqlens_q, seqlens_k = q_seqlen, kv_seqlen
+    else:
+        seqlens_q, seqlens_k = make_varlen_seqlens(batch_size, q_seqlen, kv_seqlen)
     cu_q = make_cu_seqlens(seqlens_q)
     cu_k = make_cu_seqlens(seqlens_k)
     max_seqlen_q = max(seqlens_q)
@@ -1867,3 +1875,24 @@ def test_v2_bnsd_flash_attn_with_kvcache(
     assert tuple(out.shape) == (batch, q_seqlen, num_heads, head_size)
     assert_fa_close(out, out_ref, out_pt, name="v2_bnsd_kvcache_out")
     assert_fa_close(lse, lse_ref, lse_pt, name="v2_bnsd_kvcache_lse")
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_varlen_bwd_deterministic_gqa(dtype):
+    lengths = (129, 1025)
+    cu = make_cu_seqlens(lengths).npu()
+    q_shape = (sum(lengths), 8, 128)
+    kv_shape = (sum(lengths), 2, 128)
+    q, k, v, dout = make_attention_inputs(
+        q_shape, kv_shape, kv_shape, q_shape, dtype,
+        generator=torch.Generator().manual_seed(173), device="npu",
+    )
+    out = flash_attn_varlen_func(
+        q, k, v, cu, cu, max(lengths), max(lengths),
+        dropout_p=0.0, causal=True, deterministic=True,
+    )
+    expected = torch.autograd.grad(out, (q, k, v), dout, retain_graph=True)
+    for _ in range(8):
+        actual = torch.autograd.grad(out, (q, k, v), dout, retain_graph=True)
+        for name, a, b in zip(("dQ", "dK", "dV"), actual, expected):
+            assert torch.equal(a.contiguous().view(torch.int16), b.contiguous().view(torch.int16)), name

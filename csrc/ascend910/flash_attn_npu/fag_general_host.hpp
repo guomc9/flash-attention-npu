@@ -10,6 +10,9 @@
 #include "torch_npu/csrc/framework/OpCommand.h"
 #include "third_party/op-plugin/op_plugin/include/ops.h"
 
+at::Tensor ReplayFagDropoutMask(const std::optional<at::Tensor>& rng_state, int64_t batch,
+                                int64_t q_heads, int64_t max_seqlen_q, int64_t mask_row_bytes, float p_dropout);
+
 // Launch general-purpose FAG (FlashAttentionGrad) kernel (BSND or TND).
 std::vector<at::Tensor> launch_fag_general(
     const at::Tensor &dout,
