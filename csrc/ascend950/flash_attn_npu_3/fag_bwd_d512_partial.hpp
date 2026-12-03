@@ -39,6 +39,11 @@ struct FagD512PartialLaunchArgs {
     uint32_t layoutCode{0};
     bool isCausal{false};
     bool isSoftcap{false};
+    bool useDetColumns{false};
+    uint32_t fixedDetDim{0};
+    bool groupedDkInUb{false};
+    uint32_t groupedHeadCount{0};
+    bool shortFoldGqa{false};
 };
 
 // This struct is the only type crossing the host/partial-TU boundary.  Being

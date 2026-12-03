@@ -11,6 +11,7 @@
 #include "fag_ub_layout.hpp"
 #include "fag_cast_ub_plan.hpp"
 #include "fag_det_schedule_host.hpp"
+#include "fag_causal_columns_host.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -689,14 +690,98 @@ int64_t GetFAGTilingParam(const FAGInfo& info, FAGTilingData& tiling, bool canWr
     // BN2S2 deterministic schedule (opst arch35 column-private accumulation).
     // ------------------------------------------------------------------
     if (tiling.detSchedule == static_cast<uint32_t>(DetSchedule::BN2S2)) {
-        if (info.layout == Layout::TND) {
-            // Ragged TND.  MHA uses the column-private swizzle (opst
-            // CalTNDDenseSwizzleIndex, per-batch round prefix); GQA uses
-            // opst's flat blocked partition (CalTNDDenseIndex !IS_N_EQUAL,
-            // cumulative-area prefix) with shared dk/dv workspaces because a
-            // column may straddle two lanes' slices.  Causal reuses the same
-            // dense schedules with the causal mask (masked blocks add exact
-            // zeros), like the rectangular BSND causal path.
+        // A mildly ragged square batch can share a padded column grid. The
+        // decoder drops absent tiles before forming addresses or publishing a cast.
+        const bool wideMha = tiling.groupSize == 1 && info.qkHeadDim == 256 && info.vHeadDim == 256;
+        // Three query tiles form a six-tile causal triangle. Uniform packed
+        // inputs can use the fixed triangular schedule while retaining TND
+        // offsets for Q, KV, LSE, and gradients.
+        const bool shortPackedTriangle =
+            info.layout == Layout::TND && info.maskType == MaskType::CAUSAL && info.qkHeadDim == 128 &&
+            info.vHeadDim == 128 && tiling.qTile == 128 && tiling.kvTile == 128 && info.qSeqlen > 256 &&
+            info.qSeqlen < 384 && info.qSeqlen == info.kvSeqlen && info.totalQ == info.batch * info.qSeqlen &&
+            info.totalKv == info.batch * info.kvSeqlen && (tiling.groupSize == 1 || tiling.groupSize == 4);
+        const auto heads = info.batch * info.kvHeadNum;
+        const bool shortGroupedShape =
+            info.aicNum == 28 && info.qkHeadDim == 128 && info.vHeadDim == 128 &&
+            ((tiling.groupSize == 4 && info.qSeqlen == 512 && heads == 8) ||
+             (tiling.groupSize == 2 && info.maskType == MaskType::CAUSAL && info.qSeqlen == 256 && heads == 32));
+        // Only use a rectangular schedule when every packed Q and KV span is full.
+        bool uniformShort = info.layout == Layout::TND && info.maskType != MaskType::BAND &&
+                            ((tiling.groupSize == 1 && info.qSeqlen == 512) || shortGroupedShape) &&
+                            !info.hasUsedLengths && info.softcapValue == 0 && info.actualSeqQ && info.actualSeqKv &&
+                            info.batch > 0 && info.batch < TND_SWIZZLE_PREFIX_NUM && info.qSeqlen == info.kvSeqlen &&
+                            tiling.qTile == 128 && tiling.kvTile == 128 && info.totalQ == info.batch * info.qSeqlen &&
+                            info.totalKv == info.batch * info.kvSeqlen;
+        for (uint32_t b = 0; uniformShort && b < info.batch; ++b) {
+            uniformShort = info.actualSeqQ[b] == static_cast<int64_t>(info.qSeqlen) &&
+                           info.actualSeqKv[b] == static_cast<int64_t>(info.kvSeqlen);
+        }
+        const bool shortUniformMha = uniformShort && tiling.groupSize == 1;
+        const bool shortPackedGqa = uniformShort && shortGroupedShape && tiling.groupSize == 2;
+        const bool shortGroupTable = uniformShort && shortGroupedShape && tiling.groupSize == 4;
+        const bool shortCausalMha = shortUniformMha && info.maskType == MaskType::CAUSAL &&
+                                    info.batch * info.kvHeadNum == 32 && info.aicNum == 28;
+        bool paddedTnd = info.layout == Layout::TND && !info.hasUsedLengths && info.actualSeqQ && info.actualSeqKv &&
+                         info.qSeqlen == info.kvSeqlen &&
+                         (info.qSeqlen >= 1024 || shortPackedTriangle || shortCausalMha || shortPackedGqa) &&
+                         (wideMha || (info.qkHeadDim == 128 && info.vHeadDim == 128)) &&
+                         tiling.qTile == tiling.kvTile && info.maskType != MaskType::BAND && info.batch > 0 &&
+                         info.batch + 1 <= TND_SWIZZLE_PREFIX_NUM;
+        bool uniformTnd = true;
+        for (uint32_t b = 0; paddedTnd && b < info.batch; ++b) {
+            const int64_t len = info.actualSeqQ[b];
+            uniformTnd = uniformTnd && static_cast<uint64_t>(len) == info.qSeqlen;
+            paddedTnd = len > 0 && len == info.actualSeqKv[b] && static_cast<uint64_t>(len) * 2 >= info.qSeqlen &&
+                        static_cast<uint64_t>(len) <= info.qSeqlen;
+        }
+        const bool raggedColumn = paddedTnd && !uniformTnd &&
+                                  (tiling.groupSize > 1 || wideMha || info.maskType == MaskType::NO_MASK) &&
+                                  info.kvHeadNum % 2 == 0 &&
+                                  CeilDivU64(info.batch * info.kvHeadNum * CeilDivU64(info.qSeqlen, tiling.qTile),
+                                             info.aicNum) < TND_SWIZZLE_PREFIX_NUM;
+        // Fixed-length packed wide heads can share the folded triangular
+        // column schedule. Actual TND offsets remain available to the kernel.
+        const bool wideUniformFold =
+            wideMha && uniformTnd && info.maskType == MaskType::CAUSAL &&
+            (shortCausalMha || info.qSeqlen == 1024 || info.qSeqlen == 2048 || info.qSeqlen == 4096) &&
+            info.kvHeadNum % 2 == 0;
+        paddedTnd = paddedTnd && (!wideMha || raggedColumn || wideUniformFold) &&
+                    (raggedColumn || uniformTnd || (tiling.groupSize == 1 && info.maskType == MaskType::CAUSAL));
+        if (paddedTnd) {
+            const int64_t m = CeilDivU64(info.qSeqlen, tiling.qTile);
+            const int64_t bh = info.batch * info.kvHeadNum;
+            paddedTnd = info.maskType == MaskType::CAUSAL
+                            ? (bh % 2 == 0 && m > 1 &&
+                               fag_det_host::LeftUpCausalSwizzleMaxRound(info.aicNum, m, m, bh) * tiling.groupSize <
+                                   fag_det_host::GqaDenseMaxRound(info.aicNum, m, m, bh, tiling.groupSize))
+                            : bh * m >= 2 * info.aicNum;
+        }
+        // Four full blocks per sequence and enough independent MHA heads:
+        // keep every gradient for a head on the same core. Both input tensors
+        // still use their original packed offsets in FillBlockInfoBn2s2.
+        const bool shortPackedHeads =
+            info.layout == Layout::TND && !info.hasUsedLengths && info.maskType != MaskType::BAND &&
+            info.softcapValue == 0 && tiling.groupSize == 1 && info.qkHeadDim == info.vHeadDim &&
+            (info.qkHeadDim == 128 || info.qkHeadDim == 256) && tiling.qTile == 128 && tiling.kvTile == 128 &&
+            info.qSeqlen == 512 && info.kvSeqlen == 512 && info.actualSeqQ != nullptr && info.actualSeqKv != nullptr &&
+            info.totalQ == info.batch * info.qSeqlen && info.totalKv == info.batch * info.kvSeqlen &&
+            info.batch * info.kvHeadNum >= 4ULL * info.aicNum;
+        const bool shortDenseCohorts = shortUniformMha && info.maskType == MaskType::NO_MASK && info.qkHeadDim == 128 &&
+                                       info.vHeadDim == 128 && info.aicNum == 28 && info.batch * info.kvHeadNum == 32 &&
+                                       info.kvHeadNum <= 16;
+        const bool uniformWideDense =
+            info.layout == Layout::TND && wideMha && uniformTnd && info.maskType == MaskType::NO_MASK &&
+            !info.hasUsedLengths && info.softcapValue == 0 && info.actualSeqQ && info.actualSeqKv &&
+            ((info.qSeqlen == 4096 && info.kvSeqlen == 4096) ||
+             (shortUniformMha && info.batch * info.kvHeadNum < 4ULL * info.aicNum) ||
+             (info.qSeqlen == 1024 && info.kvSeqlen == 1024 && info.batch * info.kvHeadNum == 32 && info.aicNum == 28 &&
+              info.kvHeadNum <= 16)) &&
+            tiling.qTile == 128 && tiling.kvTile == 128 && info.aicNum <= 32 &&
+            info.totalQ == info.batch * info.qSeqlen && info.totalKv == info.batch * info.kvSeqlen;
+        if (info.layout == Layout::TND && !paddedTnd && !uniformWideDense && !shortPackedHeads && !shortDenseCohorts &&
+            !shortGroupTable) {
+            // TND schedule metadata uses fixed-size per-batch prefix arrays.
             if (info.batch + 1 > TND_SWIZZLE_PREFIX_NUM || info.actualSeqQ == nullptr || info.actualSeqKv == nullptr) {
                 fprintf(stderr, "FAG950 det bn2s2 tnd: unsupported TND shape (B=%llu)\n",
                         (unsigned long long)info.batch);
@@ -709,12 +794,25 @@ int64_t GetFAGTilingParam(const FAGInfo& info, FAGTilingData& tiling, bool canWr
             // changing semantics (the mask epilogue still handles the diagonal
             // tiles).  Any batch with sq != sk keeps the dense schedule + mask,
             // which is the only correct choice under right-down alignment.
-            if (info.maskType == MaskType::CAUSAL && !gqa) {
+            // Grouped passes use the even-head segment of the causal decoder.
+            const bool groupedCausal = gqa && info.kvHeadNum % 2 == 0 && info.aicNum % 2 == 0;
+            if (info.maskType == MaskType::CAUSAL && (!gqa || groupedCausal)) {
                 bool allSquare = true;
+                uint64_t denseTiles = 0;
+                uint64_t maxQTiles = 0;
+                uint64_t maxKvTiles = 0;
                 for (uint32_t b = 0; b < info.batch; ++b) {
-                    if (info.actualSeqQ[b] != info.actualSeqKv[b]) {
+                    const int64_t length = info.actualSeqQ[b];
+                    if (length <= 0 || length != info.actualSeqKv[b]) {
                         allSquare = false;
                         break;
+                    }
+                    if (groupedCausal) {
+                        const uint64_t qTiles = CeilDivU64(length, tiling.qTile);
+                        const uint64_t kvTiles = CeilDivU64(length, tiling.kvTile);
+                        denseTiles += qTiles * kvTiles;
+                        maxQTiles = std::max(maxQTiles, qTiles);
+                        maxKvTiles = std::max(maxKvTiles, kvTiles);
                     }
                 }
                 if (allSquare) {
@@ -722,7 +820,13 @@ int64_t GetFAGTilingParam(const FAGInfo& info, FAGTilingData& tiling, bool canWr
                         static_cast<int64_t>(info.batch), info.actualSeqQ, info.actualSeqKv,
                         static_cast<int64_t>(info.kvHeadNum), static_cast<int64_t>(info.aicNum), tiling.qTile,
                         tiling.kvTile);
-                    if (tc.supported) {
+                    const uint64_t causalRounds = static_cast<uint64_t>(tc.maxRound) * tiling.groupSize;
+                    // A small triangle can spend more rounds padding its separate group passes.
+                    const uint64_t denseRounds = groupedCausal
+                                                     ? std::max({CeilDivU64(denseTiles * info.qHeadNum, info.aicNum),
+                                                                 maxQTiles * tiling.groupSize, maxKvTiles})
+                                                     : 0;
+                    if (tc.supported && (!gqa || causalRounds < denseRounds)) {
                         for (int64_t b = 0; b <= static_cast<int64_t>(info.batch) + 2 &&
                                             b < static_cast<int64_t>(TND_SWIZZLE_PREFIX_NUM);
                              ++b) {
@@ -741,7 +845,7 @@ int64_t GetFAGTilingParam(const FAGInfo& info, FAGTilingData& tiling, bool canWr
                         // disjoint rounds, so dk/dv must be shared across lanes
                         // (round barrier supplies the deterministic order).
                         tiling.detPrivDkv = 0;
-                        tiling.detMaxRound = static_cast<uint64_t>(tc.maxRound);
+                        tiling.detMaxRound = causalRounds;
                         tiling.dqPostAbsorb = 0;
                         tiling.continuousBlockNum = 1;
                         tiling.dqVecNum = 0;
@@ -765,17 +869,29 @@ int64_t GetFAGTilingParam(const FAGInfo& info, FAGTilingData& tiling, bool canWr
                     }
                 }
             }
-            // MHA swizzle requires s1Outer >= min(k, s2Outer) for every batch
-            // (intra-round dq uniqueness).  Ragged MHA shapes that violate it
-            // take the same flat blocked partition as GQA with the shared
-            // dk/dv workspaces (a column may straddle two lanes' slices).
+            // A uniform GQA grid can assign complete KV columns to AICs.
+            const int64_t firstLength = info.actualSeqQ[0];
+            const uint64_t tilesPerColumn = CeilDivU64(firstLength, tiling.qTile);
+            const uint64_t columns = info.batch * info.kvHeadNum * tilesPerColumn;
+            bool columnGqa = gqa && info.maskType == MaskType::NO_MASK && tiling.qTile == tiling.kvTile &&
+                             info.qkHeadDim == 128 && info.vHeadDim == 128 && firstLength >= 1024 &&
+                             columns >= 2 * info.aicNum;
+            for (uint32_t b = 0; columnGqa && b < info.batch; ++b) {
+                columnGqa = info.actualSeqQ[b] == firstLength && info.actualSeqKv[b] == firstLength;
+            }
+            // The MHA swizzle requires distinct dQ tiles within a round.
+            // The flat fallback allows shared dK/dV across AICs.
             const bool flat =
-                gqa || !fag_det_host::TndDenseSafe(static_cast<int64_t>(info.batch), info.actualSeqQ, info.actualSeqKv,
-                                                   static_cast<int64_t>(info.kvHeadNum),
-                                                   static_cast<int64_t>(info.aicNum), tiling.qTile, tiling.kvTile);
+                !columnGqa &&
+                (gqa || !fag_det_host::TndDenseSafe(static_cast<int64_t>(info.batch), info.actualSeqQ, info.actualSeqKv,
+                                                    static_cast<int64_t>(info.kvHeadNum),
+                                                    static_cast<int64_t>(info.aicNum), tiling.qTile, tiling.kvTile));
             int64_t prefix[TND_SWIZZLE_PREFIX_NUM] = {0};
             int64_t maxRound = 0;
-            if (flat) {
+            const uint64_t roundsPerColumn = columnGqa ? tilesPerColumn * tiling.groupSize : 0;
+            if (columnGqa) {
+                maxRound = static_cast<int64_t>(CeilDivU64(columns, info.aicNum) * roundsPerColumn);
+            } else if (flat) {
                 int64_t s1Max = 0;
                 int64_t s2Max = 0;
                 for (int64_t b = 0; b < static_cast<int64_t>(info.batch); ++b) {
@@ -807,8 +923,9 @@ int64_t GetFAGTilingParam(const FAGInfo& info, FAGTilingData& tiling, bool canWr
             for (uint32_t b = 0; b <= info.batch && b < TND_SWIZZLE_PREFIX_NUM; ++b) {
                 tiling.tndPrefix[b] = prefix[b];
             }
-            tiling.detKind = flat ? fag_det_host::KIND_TND_GQA_DENSE : fag_det_host::KIND_TND_DENSE;
-            tiling.detColumnRounds = 0; // column end uses coordinate comparison
+            tiling.detKind = columnGqa ? fag_det_host::KIND_TND_GQA_COLUMN
+                                       : (flat ? fag_det_host::KIND_TND_GQA_DENSE : fag_det_host::KIND_TND_DENSE);
+            tiling.detColumnRounds = static_cast<uint32_t>(roundsPerColumn);
             tiling.detBufNum = 1;
             tiling.detPrivDkv = flat ? 0U : 1U;
             tiling.detMaxRound = static_cast<uint64_t>(maxRound);
@@ -849,7 +966,8 @@ int64_t GetFAGTilingParam(const FAGInfo& info, FAGTilingData& tiling, bool canWr
             tiling.dvDetOffset = 0;
             return CheckBn2s2CastUb(tiling, info);
         }
-        if (info.layout != Layout::BSND && info.layout != Layout::BNSD) {
+        if (!paddedTnd && !uniformWideDense && !shortPackedHeads && !shortDenseCohorts && !shortGroupTable &&
+            info.layout != Layout::BSND && info.layout != Layout::BNSD) {
             fprintf(stderr, "FAG950 det bn2s2: only BSND/TND are supported\n");
             return -1;
         }
@@ -862,7 +980,38 @@ int64_t GetFAGTilingParam(const FAGInfo& info, FAGTilingData& tiling, bool canWr
         const int64_t k = static_cast<int64_t>(info.aicNum);
 
         const bool causal = info.maskType == MaskType::CAUSAL;
-        const fag_det_host::Selection sel = fag_det_host::SelectSchedule(causal, bh, m, n, g, k);
+        const bool squareGqa = info.qSeqlen == info.kvSeqlen && tiling.qTile == tiling.kvTile;
+        fag_det_host::Selection sel = fag_det_host::SelectSchedule(causal && (g == 1 || squareGqa), bh, m, n, g, k);
+        // With enough independent heads, one lane can own all three gradients.
+        // With many independent heads, extending ownership helps medium-length D256
+        // and long causal D128. Long D256 benefits from distributing its KV columns.
+        // Uniform packed sequences can keep all three gradients on their
+        // owning head while the TND decoder keeps its cumulative offsets.
+        const bool packedHead = paddedTnd && uniformTnd && !causal && g == 1 &&
+                                info.totalQ == info.batch * info.qSeqlen &&
+                                info.totalKv == info.batch * info.kvSeqlen && info.qkHeadDim == 128 &&
+                                info.vHeadDim == 128 && bh >= 4 * k && m >= 2 && m <= 16;
+        const bool longHead = info.layout == Layout::BSND &&
+                              ((m <= 16 && info.qkHeadDim == 256 && info.vHeadDim == 256) ||
+                               (m > 16 && m <= 32 && causal && info.qkHeadDim == 128 && info.vHeadDim == 128));
+        if (g == 1 && squareGqa && m >= 2 && (m <= 8 || longHead || packedHead) && bh >= 4 * k &&
+            info.maskType != MaskType::BAND && info.qkHeadDim <= 256 && info.vHeadDim <= 256) {
+            sel.kind = causal ? fag_det_host::KIND_HEAD_CAUSAL : fag_det_host::KIND_HEAD_DENSE;
+        }
+        const bool foldMha = info.layout == Layout::BSND && causal && squareGqa && g == 1 && bh % 2 == 0 && m >= 2 &&
+                             ((m >= 32 && bh >= 4 * k && info.qkHeadDim == 256 && info.vHeadDim == 256) ||
+                              (bh < 4 * k && info.qkHeadDim == 128 && info.vHeadDim == 128) ||
+                              (bh >= k && bh < 4 * k && m <= 32 && !info.hasUsedLengths && info.qkHeadDim == 256 &&
+                               info.vHeadDim == 256));
+        if ((paddedTnd && causal) || foldMha) {
+            sel.kind = fag_det_host::KIND_GQA_CAUSAL;
+        }
+        const bool groupedColumn = (g > 1 || (paddedTnd && !packedHead)) && info.maskType == MaskType::NO_MASK &&
+                                   squareGqa && info.qkHeadDim == 128 && info.vHeadDim == 128 && info.qSeqlen >= 1024 &&
+                                   bh * n >= 2 * k;
+        if (groupedColumn) {
+            sel.kind = paddedTnd ? fag_det_host::KIND_PADDED_COLUMN : fag_det_host::KIND_TND_GQA_COLUMN;
+        }
         if (!sel.supported) {
             fprintf(stderr,
                     "FAG950 det bn2s2: no schedule for causal=%d B=%llu N2=%llu "
@@ -872,12 +1021,14 @@ int64_t GetFAGTilingParam(const FAGInfo& info, FAGTilingData& tiling, bool canWr
             return -1;
         }
         tiling.detKind = sel.kind;
-        tiling.detColumnRounds = static_cast<uint32_t>(fag_det_host::ScheduleColumnRounds(sel.kind, m, n));
+        const bool groupedFold = sel.kind == fag_det_host::KIND_GQA_CAUSAL;
+        tiling.detColumnRounds = (groupedColumn || groupedFold)
+                                     ? static_cast<uint32_t>(m * g)
+                                     : static_cast<uint32_t>(fag_det_host::ScheduleColumnRounds(sel.kind, m, n));
         tiling.detBufNum = fag_det_host::ScheduleBufNum(sel.kind);
-        // GQA shares one dk/dv column between the g query heads, so the
-        // per-core private buffer + early cast only applies to MHA (g == 1);
-        // GQA keeps the ordered atomic accumulation in the full workspaces.
-        tiling.detPrivDkv = (g == 1) ? 1U : 0U;
+        // The grouped schedules assign every query head of each KV column
+        // to a single core. Other GQA schedules use shared gradient buffers.
+        tiling.detPrivDkv = (g == 1 || groupedColumn || groupedFold) ? 1U : 0U;
         // Idle-core trim: small shapes need far fewer cores than the device
         // has, yet every launched core pays the deterministic prologue
         // (event/flag init, private dk/dv slot setup) plus one grid barrier
@@ -895,6 +1046,309 @@ int64_t GetFAGTilingParam(const FAGInfo& info, FAGTilingData& tiling, bool canWr
         }
         tiling.usedCoreNum = static_cast<uint32_t>(activeCore);
         tiling.detMaxRound = static_cast<uint64_t>(maxRound);
+        const bool denseFixed =
+            ((info.layout == Layout::BSND && m >= 16 && m <= 32) || (paddedTnd && uniformTnd && bh == 8 && m == 16)) &&
+            !info.hasUsedLengths && info.maskType == MaskType::NO_MASK && squareGqa && g == 4 &&
+            info.qkHeadDim == 128 && info.vHeadDim == 128 && info.batch <= 16 && info.kvHeadNum <= 16 &&
+            bh * n <= 4 * TND_SWIZZLE_PREFIX_NUM && k + 1 <= TND_SWIZZLE_PREFIX_NUM;
+        if ((raggedColumn && paddedTnd) || denseFixed) {
+            if (denseFixed) {
+                tiling.tndPrefix[0] = 0;
+                tiling.tndCausalP1[0] = 0;
+            }
+            const auto queryTiles = [&](uint32_t b) -> int64_t {
+                return denseFixed ? m : static_cast<int64_t>(CeilDivU64(info.actualSeqQ[b], tiling.qTile));
+            };
+            const int64_t heads = causal ? info.kvHeadNum / 2 : info.kvHeadNum;
+            int64_t columns = 0;
+            for (uint32_t b = 0; b < info.batch; ++b) {
+                const int64_t tiles = queryTiles(b);
+                columns += tiles * heads;
+                tiling.tndPrefix[b + 1] = columns;
+            }
+            const int64_t cores = std::min<int64_t>(k, columns);
+            const int64_t waves = CeilDivU64(columns, cores);
+            uint32_t batch = 0;
+            int64_t rounds = 0;
+            for (int64_t wave = 0; wave < waves; ++wave) {
+                int64_t span = 0;
+                for (int64_t col = wave * cores; col < std::min(columns, (wave + 1) * cores); ++col) {
+                    while (col >= tiling.tndPrefix[batch + 1])
+                        ++batch;
+                    span = std::max<int64_t>(span, queryTiles(batch));
+                }
+                rounds += (span + (causal ? 1 : 0)) * g;
+                tiling.tndCausalP1[wave + 1] = rounds;
+            }
+            tiling.detKind = fag_det_host::KIND_RAGGED_COLUMN;
+            tiling.usedCoreNum = cores;
+            tiling.detMaxRound = rounds;
+            if (!causal && info.batch <= 16 && info.kvHeadNum <= 16 && CeilDivU64(info.qSeqlen, tiling.qTile) <= 256 &&
+                columns <= 4 * TND_SWIZZLE_PREFIX_NUM && cores + 1 <= TND_SWIZZLE_PREFIX_NUM) {
+                std::vector<std::pair<int, uint16_t>> tasks;
+                for (uint32_t b = 0; b < info.batch; ++b) {
+                    const int tiles = queryTiles(b);
+                    for (uint32_t h = 0; h < info.kvHeadNum; ++h) {
+                        for (int col = 0; col < tiles; ++col)
+                            tasks.emplace_back(tiles, (b << 12) | (h << 8) | col);
+                    }
+                }
+                std::stable_sort(tasks.begin(), tasks.end(), [](auto a, auto b) { return a.first > b.first; });
+                std::vector<int> load(cores);
+                std::vector<std::vector<uint16_t>> lanes(cores);
+                for (auto task : tasks) {
+                    const int c = std::min_element(load.begin(), load.end()) - load.begin();
+                    lanes[c].push_back(task.second);
+                    load[c] += task.first;
+                }
+                if (g == 4 && m <= 16 && cores <= LEGACY_VARLEN_CORES) {
+                    struct WeightedColumn {
+                        uint32_t tasks;
+                    };
+                    std::vector<WeightedColumn> weights;
+                    std::vector<uint8_t> owners;
+                    std::vector<uint32_t> initial(cores);
+                    uint32_t work = 0;
+                    for (auto task : tasks) {
+                        const uint32_t w = task.first;
+                        const auto core = std::min_element(initial.begin(), initial.end()) - initial.begin();
+                        owners.push_back(core);
+                        weights.push_back({w});
+                        initial[core] += w;
+                        work += w;
+                    }
+                    TryTightFullColumnPacking(weights.data(), tasks.size(), cores, work, owners.data());
+                    for (auto& lane : lanes)
+                        lane.clear();
+                    std::fill(load.begin(), load.end(), 0);
+                    for (size_t i = 0; i < tasks.size(); ++i) {
+                        lanes[owners[i]].push_back(tasks[i].second);
+                        load[owners[i]] += tasks[i].first;
+                    }
+                    // Stagger starting batches to spread simultaneous dQ writes.
+                    for (size_t lane = 0; lane < lanes.size(); ++lane) {
+                        auto& list = lanes[lane];
+                        if (!list.empty())
+                            std::rotate(list.begin(), list.begin() + lane % list.size(), list.end());
+                    }
+                }
+                const int64_t balancedRounds = g * *std::max_element(load.begin(), load.end());
+                if (balancedRounds <= rounds) {
+                    std::vector<int> first;
+                    tiling.detDenseFirst = m <= 16;
+                    if (tiling.detDenseFirst) {
+                        first.assign(bh * 16, balancedRounds);
+                        for (const auto& lane : lanes) {
+                            int step = 0;
+                            for (auto task : lane) {
+                                const int b = task >> 12, h = (task >> 8) & 15, col = task & 255;
+                                const int tiles = queryTiles(b);
+                                for (int t = 0; t < tiles; ++t, ++step) {
+                                    auto& value = first[(b * info.kvHeadNum + h) * 16 + (step + col) % tiles];
+                                    value = std::min(value, step);
+                                }
+                            }
+                        }
+                    }
+                    uint32_t pos = 0;
+                    for (int c = 0; c < cores; ++c) {
+                        int step = 0;
+                        tiling.tndCausalP1[c] = pos;
+                        for (auto task : lanes[c]) {
+                            const uint32_t idx = pos / 4, bits = 16 * (pos % 4);
+                            uint64_t word = bits ? static_cast<uint64_t>(tiling.tndCausalP2[idx]) : 0;
+                            tiling.tndCausalP2[idx] = word | (static_cast<uint64_t>(task) << bits);
+                            if (tiling.detDenseFirst) {
+                                const int b = task >> 12, h = (task >> 8) & 15, col = task & 255;
+                                const int tiles = queryTiles(b);
+                                uint32_t mask = 0;
+                                for (int t = 0; t < tiles; ++t, ++step) {
+                                    const int row = (step + col) % tiles;
+                                    if (first[(b * info.kvHeadNum + h) * 16 + row] == step)
+                                        mask |= 1U << row;
+                                }
+                                const uint64_t old = bits ? static_cast<uint64_t>(tiling.tndPrefix[idx]) : 0;
+                                tiling.tndPrefix[idx] = old | (static_cast<uint64_t>(mask) << bits);
+                            }
+                            ++pos;
+                        }
+                    }
+                    tiling.tndCausalP1[cores] = pos;
+                    tiling.detKind = fag_det_host::KIND_BALANCED_COLUMN;
+                    tiling.detMaxRound = balancedRounds;
+                }
+            }
+            tiling.detPrivDkv = 1;
+            tiling.detBufNum = 1;
+        }
+        // Assign complete triangular KV columns to cores. The stored first-row mask
+        // identifies the first writer of each dQ tile across all owners of the head.
+        if (causal && squareGqa && (info.layout == Layout::BSND || paddedTnd) && !info.hasUsedLengths && g == 1 &&
+            m >= 4 && m <= 32 && bh == 32 && info.batch <= 16 && info.kvHeadNum <= 16 && info.qkHeadDim == 128 &&
+            info.vHeadDim == 128 && k <= LEGACY_VARLEN_CORES) {
+            std::vector<int> lengths;
+            for (uint32_t batch = 0; batch < info.batch; ++batch) {
+                const int tiles = paddedTnd ? CeilDivU64(info.actualSeqQ[batch], tiling.qTile) : m;
+                lengths.insert(lengths.end(), info.kvHeadNum, tiles);
+            }
+            const auto plan = fag_causal_columns::Make(lengths, k);
+            const bool fits = std::all_of(plan.lanes.begin(), plan.lanes.end(), [](const auto& lane) {
+                return 4 * lane.size() <= FAGTilingData::MAX_PLANNED_COLUMNS;
+            });
+            if (fits && plan.steps > 0 && plan.steps <= tiling.detMaxRound) {
+                int cursor = 0;
+                for (int core = 0; core < k; ++core) {
+                    tiling.tndCausalP1[core] = cursor;
+                    uint16_t* entry = tiling.columnPlan[core];
+                    for (const auto& col : plan.lanes[core]) {
+                        const uint32_t b = col.head / info.kvHeadNum, h = col.head % info.kvHeadNum;
+                        *entry++ = (b << 12) | (h << 8) | col.col;
+                        *entry++ = col.start;
+                        *entry++ = static_cast<uint16_t>(col.firstRows);
+                        *entry++ = static_cast<uint16_t>(col.firstRows >> 16);
+                        ++cursor;
+                    }
+                }
+                tiling.tndCausalP1[k] = cursor;
+                tiling.detKind = fag_det_host::KIND_BALANCED_COLUMN;
+                tiling.detDenseFirst = 2;
+                tiling.detMaxRound = plan.steps;
+                tiling.usedCoreNum = k;
+                tiling.detPrivDkv = 1;
+                tiling.detBufNum = 1;
+            }
+        }
+        if (causal && squareGqa && g > 1 && !info.hasUsedLengths && (info.layout == Layout::BSND || paddedTnd) &&
+            info.qkHeadDim == 128 && info.vHeadDim == 128 && info.batch <= 16 && info.kvHeadNum <= 16 && m <= 32 &&
+            bh * m <= 2 * TND_SWIZZLE_PREFIX_NUM && k + 1 <= TND_SWIZZLE_PREFIX_NUM) {
+            std::vector<int> lengths;
+            for (uint32_t b = 0; b < info.batch; ++b) {
+                const int nt = paddedTnd ? CeilDivU64(info.actualSeqQ[b], tiling.qTile) : m;
+                lengths.insert(lengths.end(), info.kvHeadNum, nt);
+            }
+            const bool fillGaps = paddedTnd && uniformTnd && g == 4 && bh == 8 && m == 32 && k == 28;
+            const auto plan = fag_causal_columns::Make(lengths, k, fillGaps);
+            if (plan.steps > 0 && plan.steps < 65536 && static_cast<uint64_t>(plan.steps * g) <= tiling.detMaxRound) {
+                uint32_t id = 0;
+                for (int lane = 0; lane < k; ++lane) {
+                    tiling.tndCausalP1[lane] = id;
+                    for (const auto& task : plan.lanes[lane]) {
+                        const uint32_t h = task.head % info.kvHeadNum, b = task.head / info.kvHeadNum;
+                        const uint32_t desc =
+                            (static_cast<uint32_t>(task.start) << 16) | (b << 12) | (h << 8) | task.col;
+                        const uint32_t shift = (id % 2) * 32;
+                        uint64_t prior = shift ? static_cast<uint64_t>(tiling.tndCausalP2[id / 2]) : 0;
+                        tiling.tndCausalP2[id / 2] = prior | (static_cast<uint64_t>(desc) << shift);
+                        prior = shift ? static_cast<uint64_t>(tiling.tndPrefix[id / 2]) : 0;
+                        tiling.tndPrefix[id / 2] = prior | (static_cast<uint64_t>(task.firstRows) << shift);
+                        ++id;
+                    }
+                }
+                tiling.tndCausalP1[k] = id;
+                tiling.detKind = fag_det_host::KIND_BALANCED_COLUMN;
+                tiling.detMaxRound = plan.steps * g;
+                tiling.usedCoreNum = k;
+                tiling.detPrivDkv = 1;
+                tiling.detBufNum = 1;
+            }
+        }
+        const bool denseBsndHeads =
+            info.layout == Layout::BSND && info.maskType == MaskType::NO_MASK && info.qkHeadDim == info.vHeadDim &&
+            ((info.qkHeadDim == 128 && (m == 8 || m == 16)) || (info.qkHeadDim == 256 && m == 8));
+        const bool dense = (packedHead || denseBsndHeads) && !causal && !info.hasUsedLengths &&
+                           info.softcapValue == 0 && squareGqa && g == 1 && bh >= 4 * k && bh % k && m >= 8 &&
+                           m <= 32 && info.qSeqlen == m * tiling.qTile && info.batch <= 255 && info.kvHeadNum <= 16 &&
+                           k + 1 <= TND_SWIZZLE_PREFIX_NUM;
+        const bool triangular =
+            (info.layout == Layout::BSND || (paddedTnd && uniformTnd && shortPackedTriangle)) && causal &&
+            !info.hasUsedLengths && info.softcapValue == 0 && squareGqa && g == 1 && bh >= 4 * k && bh % k &&
+            ((m == 3 && info.qSeqlen < m * tiling.qTile && info.qkHeadDim == 128) ||
+             (info.qSeqlen == m * tiling.qTile &&
+              ((m == 16 && (info.qkHeadDim == 128 || info.qkHeadDim == 256)) || (m == 8 && info.qkHeadDim == 256)))) &&
+            info.qkHeadDim == info.vHeadDim && info.batch <= 255 && info.kvHeadNum <= 16 &&
+            k + 1 <= TND_SWIZZLE_PREFIX_NUM;
+        if (dense || triangular) {
+            const int64_t headWeight = causal ? m * (m + 1) / 2 : m * m;
+            const auto weight = [&](int64_t id) -> int64_t {
+                const int64_t col = id % m;
+                return id / m * headWeight + (causal ? col * (2 * m - col + 1) / 2 : col * m);
+            };
+            // A partial 128-token tail occupies fewer 16x16 MMAD blocks.
+            // Split by padded matrix work; keep kernel rounds in task units.
+            std::vector<int64_t> columnCost(m + 1, 0);
+            const int64_t tailBlocks = CeilDivU64(info.qSeqlen - (m - 1) * tiling.qTile, 16);
+            const int64_t fullBlocks = CeilDivU64(tiling.qTile, 16);
+            for (int64_t col = 0; col < m; ++col) {
+                const int64_t width = col + 1 == m ? tailBlocks : fullBlocks;
+                const int64_t height = (causal ? m - col - 1 : m - 1) * fullBlocks + tailBlocks;
+                columnCost[col + 1] = columnCost[col] + width * height;
+            }
+            const auto cost = [&](int64_t id) -> int64_t { return id / m * columnCost[m] + columnCost[id % m]; };
+            int64_t id = 0, previousWeight = 0, maxLane = 0;
+            tiling.tndCausalP1[0] = 0;
+            for (int64_t core = 1; core <= k; ++core) {
+                const int64_t target = core * bh * columnCost[m];
+                while (id < bh * m && (cost(id) + cost(id + 1)) * k <= 2 * target)
+                    ++id;
+                tiling.tndCausalP1[core] = id;
+                maxLane = std::max(maxLane, weight(id) - previousWeight);
+                previousWeight = weight(id);
+            }
+            tiling.detDenseFirst = 5;
+            tiling.detKind = fag_det_host::KIND_BALANCED_COLUMN;
+            tiling.detColumnRounds = headWeight;
+            tiling.detMaxRound = maxLane;
+            tiling.usedCoreNum = k;
+            tiling.detPrivDkv = 1;
+            tiling.detBufNum = 1;
+        }
+        // Each lane owns one full head. Transfer the leftover heads between
+        // cohorts at column boundaries, while other lanes compute their own heads.
+        const int64_t extraHeads = bh - k;
+        if ((info.layout == Layout::BSND || shortDenseCohorts || (uniformWideDense && m == 8)) &&
+            info.maskType == MaskType::NO_MASK && !info.hasUsedLengths && info.softcapValue == 0 && g == 1 &&
+            squareGqa && k == 28 && extraHeads == 4 && (m == 4 || m == 8 || m == 16) &&
+            info.qSeqlen == m * tiling.qTile && tiling.qTile == 128 && info.qkHeadDim == info.vHeadDim &&
+            ((info.qkHeadDim == 256 && m >= 8) || info.qkHeadDim == 128) && info.batch <= 255 && info.kvHeadNum <= 16 &&
+            k + 1 <= TND_SWIZZLE_PREFIX_NUM) {
+            const int lanes = k / extraHeads;
+            uint32_t columns = 0, largest = 0;
+            for (int col = 0; col <= m; ++col)
+                tiling.tndPrefix[col] = 0;
+            for (int lane = 0; lane < k; ++lane) {
+                const int rank = lane % lanes;
+                const uint32_t first = rank * m / lanes;
+                const uint32_t end = (rank + 1) * m / lanes;
+                const uint32_t tail = k + lane / lanes;
+                tiling.tndCausalP1[lane] = columns;
+                tiling.tndCausalP2[lane] = (tail << 16) | (end << 8) | first;
+                if (first > 0 && end > first) {
+                    // Fewer columns than lanes leaves empty assignments. Toggle
+                    // the event only when a new nonempty owner actually starts.
+                    const int transfer = m < lanes ? first : rank;
+                    tiling.tndPrefix[first] = 1 + ((transfer - 1) & 1);
+                }
+                columns += m + end - first;
+                largest = std::max<uint32_t>(largest, m + end - first);
+            }
+            tiling.tndCausalP1[k] = columns;
+            tiling.detDenseFirst = 6;
+            tiling.detKind = fag_det_host::KIND_BALANCED_COLUMN;
+            tiling.detColumnRounds = m;
+            tiling.detMaxRound = largest * m;
+            tiling.usedCoreNum = k;
+            tiling.detPrivDkv = 1;
+            tiling.detBufNum = 1;
+        }
+        const bool wideDenseColumns =
+            (info.layout == Layout::BSND || uniformWideDense) && (info.qSeqlen <= 512 || info.qSeqlen >= 4096) &&
+            (sel.kind == fag_det_host::KIND_DENSE_INDEX || sel.kind == fag_det_host::KIND_DENSE_SWIZZLE);
+        tiling.wideDvResident =
+            info.qkHeadDim == 256 && info.vHeadDim == 256 && tiling.detPrivDkv && tiling.detBufNum == 1 &&
+            (wideDenseColumns || tiling.detKind == fag_det_host::KIND_HEAD_DENSE ||
+             tiling.detKind == fag_det_host::KIND_HEAD_CAUSAL || tiling.detKind == fag_det_host::KIND_GQA_CAUSAL ||
+             tiling.detKind == fag_det_host::KIND_RAGGED_COLUMN ||
+             tiling.detKind == fag_det_host::KIND_BALANCED_COLUMN);
         tiling.dqPostAbsorb = 0;
         // One scheduled task per cube core per round; the paired AIVs are
         // driven by the existing V1/V2 pipeline plus the per-column dk/dv
