@@ -288,11 +288,16 @@ class FAIKernel950 {
 
 #ifdef __DAV_VEC__
         coreIdx = AscendC::GetBlockIdx() / AscendC::GetSubBlockNum();
-        EpilogueOnlineSoftmax epilogueOnlineSoftmax(resource, ubPlan, scaleValue_, softcapValue_);
+        EpilogueOnlineSoftmax epilogueOnlineSoftmax(resource, ubPlan, scaleValue_, softcapValue_, params.sink);
         EpilogueRescaleO epilogueRescaleO(resource, ubPlan);
+        epilogueRescaleO.SetHasSink(params.sink != nullptr);
         // Plan-based buffers only for plans that carry a dedicated LSE scratch
         // (D512); every legacy plan keeps the established fixed offsets.
         Epilogue::Block::InitOutputs950<ArchTag, ElementO> initOutputs(resource, ubPlan);
+        AscendC::GlobalTensor<float> gSink;
+        if (params.sink != nullptr) {
+            gSink.SetGlobalBuffer((__gm__ float*)params.sink);
+        }
 #endif
 
         int64_t strideQ = 0;
@@ -717,6 +722,12 @@ class FAIKernel950 {
 #endif
             const uint32_t taskStatsSlot = taskSeq % fa950_plan::STATS_TASK_STAGES;
             if (kvSLoopCount != 0U) {
+#ifdef __DAV_VEC__
+                // When a task is split across cores (FlashDecode), seed sink
+                // only on the first split so combine counts exp(sink) once.
+                epilogueOnlineSoftmax.SetTaskSink(qNStartIdx,
+                                                  params.sink != nullptr && (!writePartial || kvSplitStart == kvStart));
+#endif
                 PvTaskDesc& pvTask = pvTasks[taskStatsSlot];
 #ifdef __DAV_CUBE__
                 pvTask.gmOffsetV = static_cast<uint64_t>(gmOffsetV);
@@ -1047,7 +1058,8 @@ class FAIKernel950 {
 #ifdef __DAV_VEC__
                 initOutputs.template operator()<LseMode>(gO[gmOffsetO], gLse[lseOffset], qSBlockSize, qNBlockSize,
                                                          lseHeadStride, embedV_, static_cast<uint32_t>(strideO),
-                                                         static_cast<uint32_t>(oHeadStride));
+                                                         static_cast<uint32_t>(oHeadStride), params.sink != nullptr,
+                                                         gSink, qNStartIdx);
 #endif
             }
             // Only tasks that issued softmax work consume a statistics slot.
@@ -1267,7 +1279,7 @@ __aicore__ inline void RunFAInfer(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR mask,
                                   GM_ADDR lse, GM_ADDR actualQseqlen, GM_ADDR actualKvseqlen, GM_ADDR seqUsedQ,
                                   GM_ADDR seqUsedKv, GM_ADDR workspace, GM_ADDR tiling, float scaleValue,
                                   float softcapValue, uint32_t numBlocks, uint32_t maxNumBlocksPerBatch,
-                                  int64_t kvSeqlenAllocated, FwdStorageParams storage)
+                                  int64_t kvSeqlenAllocated, FwdStorageParams storage, GM_ADDR sink = nullptr)
 {
     using ArchTag = Arch::Ascend950;
     using ElementQ = InDtype;
@@ -1347,6 +1359,7 @@ __aicore__ inline void RunFAInfer(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR mask,
                            maxNumBlocksPerBatch,
                            kvSeqlenAllocated,
                            storage};
+    params.sink = sink;
     Kernel faInfer;
     // Cross-group tail fusion is a masked-only decomposition: the unmasked path
     // runs the DN variant, which has no KV segments. The AICPU metadata applies
@@ -1366,12 +1379,12 @@ __schedmode__(1) CATLASS_GLOBAL
     void FAInfer(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR mask, GM_ADDR blockTables, GM_ADDR o, GM_ADDR lse,
                  GM_ADDR actualQseqlen, GM_ADDR actualKvseqlen, GM_ADDR seqUsedQ, GM_ADDR seqUsedKv, GM_ADDR workspace,
                  GM_ADDR tiling, float scaleValue, float softcapValue, uint32_t numBlocks,
-                 uint32_t maxNumBlocksPerBatch, int64_t kvSeqlenAllocated, FwdStorageParams storage)
+                 uint32_t maxNumBlocksPerBatch, int64_t kvSeqlenAllocated, FwdStorageParams storage, GM_ADDR sink)
 {
     RunFAInfer<InDtype, SMDtype, qFormat, kvFormat, kvcacheType, kvcacheShape, maskCategory, cacheLayout, LseMode,
                HasSoftcap>(q, k, v, mask, blockTables, o, lse, actualQseqlen, actualKvseqlen, seqUsedQ, seqUsedKv,
                            workspace, tiling, scaleValue, softcapValue, numBlocks, maxNumBlocksPerBatch,
-                           kvSeqlenAllocated, storage);
+                           kvSeqlenAllocated, storage, sink);
 }
 
 template <class InDtype, class SMDtype, Format qFormat, Format kvFormat, CacheMode kvcacheType, PageShape kvcacheShape,
@@ -1380,14 +1393,14 @@ __schedmode__(1) CATLASS_GLOBAL
     void FAInferDn(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR mask, GM_ADDR blockTables, GM_ADDR o, GM_ADDR lse,
                    GM_ADDR actualQseqlen, GM_ADDR actualKvseqlen, GM_ADDR seqUsedQ, GM_ADDR seqUsedKv,
                    GM_ADDR workspace, GM_ADDR tiling, float scaleValue, float softcapValue, uint32_t numBlocks,
-                   uint32_t maxNumBlocksPerBatch, int64_t kvSeqlenAllocated, FwdStorageParams storage)
+                   uint32_t maxNumBlocksPerBatch, int64_t kvSeqlenAllocated, FwdStorageParams storage, GM_ADDR sink)
 {
     const auto* plan = reinterpret_cast<__gm__ const FAInferTilingData*>(tiling);
     if (workspace != nullptr && plan->flashDecodeFlag != 0U) {
         RunFAInfer<InDtype, SMDtype, qFormat, kvFormat, kvcacheType, kvcacheShape, maskCategory, cacheLayout, LseMode,
                    HasSoftcap>(q, k, v, mask, blockTables, o, lse, actualQseqlen, actualKvseqlen, seqUsedQ, seqUsedKv,
                                workspace, tiling, scaleValue, softcapValue, numBlocks, maxNumBlocksPerBatch,
-                               kvSeqlenAllocated, storage);
+                               kvSeqlenAllocated, storage, sink);
         return;
     }
     using ArchTag = Arch::Ascend950;
@@ -1461,6 +1474,7 @@ __schedmode__(1) CATLASS_GLOBAL
                            maxNumBlocksPerBatch,
                            kvSeqlenAllocated,
                            storage};
+    params.sink = sink;
     Kernel faInfer;
     faInfer(params);
 }

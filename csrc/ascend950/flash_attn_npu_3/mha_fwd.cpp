@@ -9,6 +9,7 @@
 // ✅ return_softmax_lse
 // ✅ num_splits (FlashDecode)
 // ✅ scheduler_metadata for automatic FlashDecode and regular attention
+// ✅ learnable_sink (FP16/BF16 QKV, [num_heads] FP32/BF16/FP16 sink)
 // ❌ pack_gqa, leftpad_k
 
 #include <algorithm>
@@ -40,20 +41,22 @@
 using flash_attn_npu_950_v3::fill_inference_context;
 using flash_attn_npu_950_v3::SeqlenScratch;
 
-std::vector<at::Tensor>
-mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_new_, std::optional<at::Tensor> v_new_,
-        std::optional<at::Tensor> q_v_, std::optional<at::Tensor> out_, std::optional<at::Tensor> cu_seqlens_q_,
-        std::optional<at::Tensor> cu_seqlens_k_, std::optional<at::Tensor> cu_seqlens_k_new_,
-        std::optional<at::Tensor> seqused_q_, std::optional<at::Tensor> seqused_k_,
-        std::optional<int64_t> max_seqlen_q_, std::optional<int64_t> max_seqlen_k_,
-        std::optional<at::Tensor> page_table_, std::optional<at::Tensor> kv_batch_idx_,
-        std::optional<at::Tensor> leftpad_k_, std::optional<at::Tensor> rotary_cos_,
-        std::optional<at::Tensor> rotary_sin_, std::optional<at::Tensor> seqlens_rotary_,
-        std::optional<at::Tensor> q_descale_, std::optional<at::Tensor> k_descale_,
-        std::optional<at::Tensor> v_descale_, std::optional<float> softmax_scale_, bool is_causal,
-        int64_t window_size_left, int64_t window_size_right, int64_t attention_chunk, float softcap,
-        bool is_rotary_interleaved, std::optional<at::Tensor> scheduler_metadata_, int64_t num_splits,
-        std::optional<bool> pack_gqa_, int64_t sm_margin, bool return_softmax_lse, int64_t layout)
+std::vector<at::Tensor> mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_new_,
+                                std::optional<at::Tensor> v_new_, std::optional<at::Tensor> q_v_,
+                                std::optional<at::Tensor> out_, std::optional<at::Tensor> cu_seqlens_q_,
+                                std::optional<at::Tensor> cu_seqlens_k_, std::optional<at::Tensor> cu_seqlens_k_new_,
+                                std::optional<at::Tensor> seqused_q_, std::optional<at::Tensor> seqused_k_,
+                                std::optional<int64_t> max_seqlen_q_, std::optional<int64_t> max_seqlen_k_,
+                                std::optional<at::Tensor> page_table_, std::optional<at::Tensor> kv_batch_idx_,
+                                std::optional<at::Tensor> leftpad_k_, std::optional<at::Tensor> rotary_cos_,
+                                std::optional<at::Tensor> rotary_sin_, std::optional<at::Tensor> seqlens_rotary_,
+                                std::optional<at::Tensor> q_descale_, std::optional<at::Tensor> k_descale_,
+                                std::optional<at::Tensor> v_descale_, std::optional<float> softmax_scale_,
+                                bool is_causal, int64_t window_size_left, int64_t window_size_right,
+                                int64_t attention_chunk, float softcap, bool is_rotary_interleaved,
+                                std::optional<at::Tensor> scheduler_metadata_, int64_t num_splits,
+                                std::optional<bool> pack_gqa_, int64_t sm_margin, bool return_softmax_lse,
+                                int64_t layout, std::optional<at::Tensor> learnable_sink_ = std::nullopt)
 {
     // ============================================================
     // 0. Device guard + stream + AIC core count
@@ -276,6 +279,22 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
 
     TORCH_CHECK(quantMode == 0 || (head_size_q == 128 && head_size_v == 128),
                 "950 V3 FP8 requires Q/K/V head dimensions of 128");
+    const bool has_sink = learnable_sink_.has_value();
+    at::Tensor sink_fp32;
+    uint8_t* sinkDev = nullptr;
+    if (has_sink) {
+        const at::Tensor& sink = learnable_sink_.value();
+        TORCH_CHECK(quantMode == 0, "950 backend (v3) learnable_sink does not support FP8 inputs");
+        TORCH_CHECK(sink.device() == q.device(), "learnable_sink must be on the same device as query");
+        TORCH_CHECK(sink.scalar_type() == at::kFloat || sink.scalar_type() == at::kBFloat16 ||
+                        sink.scalar_type() == at::kHalf,
+                    "learnable_sink must have dtype float32, bfloat16, or float16");
+        TORCH_CHECK(sink.dim() == 1 && sink.size(0) == static_cast<int64_t>(num_heads),
+                    "learnable_sink must be a rank-1 tensor with num_heads (", num_heads, ") elements");
+        TORCH_CHECK(sink.is_contiguous(), "learnable_sink must be contiguous");
+        sink_fp32 = sink.scalar_type() == at::kFloat ? sink : sink.to(at::kFloat).contiguous();
+        sinkDev = static_cast<uint8_t*>(sink_fp32.data_ptr());
+    }
     GM_ADDR qDescale = nullptr;
     GM_ADDR kDescale = nullptr;
     GM_ADDR vDescale = nullptr;
@@ -549,7 +568,7 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
     auto seqUsedKvDev = seqused_k_.has_value() ? static_cast<uint8_t*>(seqused_k_.value().data_ptr()) : nullptr;
     auto blockTableDev = paged_KV ? static_cast<uint8_t*>(page_table.data_ptr()) : nullptr;
     const bool enableDN =
-        !flashDecodeEnabled && (!is_causal) && (!is_local) && (head_size_q <= 256) && (head_size_v <= 256);
+        !flashDecodeEnabled && (!is_causal) && (!is_local) && (head_size_q <= 256) && (head_size_v <= 256) && !has_sink;
 
     const float softmax_scale = softmax_scale_.value_or(1.0f / std::sqrt(static_cast<float>(head_size_q)));
     const float scale_value = is_softcap ? 2.0f * softmax_scale / softcap : softmax_scale;
@@ -588,24 +607,28 @@ mha_fwd(at::Tensor q, at::Tensor k, at::Tensor v, std::optional<at::Tensor> k_ne
         {paged_KV ? static_cast<uint64_t>(k.stride(0)) : 0U, paged_KV ? static_cast<uint64_t>(v.stride(0)) : 0U,
          paged_KV ? static_cast<uint64_t>(k.stride(1)) : 0U, paged_KV ? static_cast<uint64_t>(v.stride(1)) : 0U,
          paged_KV ? static_cast<uint64_t>(k.stride(2)) : 0U, paged_KV ? static_cast<uint64_t>(v.stride(2)) : 0U,
-         is_varlen_q ? static_cast<uint64_t>(q.size(0)) : 0U}};
+         is_varlen_q ? static_cast<uint64_t>(q.size(0)) : 0U},
+        sinkDev};
     // RunOpApiV2 keeps the kernel launch inside a torch_npu op context so it can
     // be captured by NPUGraph; an explicit aclrtSynchronizeStream here would
     // fail graph capture with a device error.
-    fa_profile::RunAiCore(
-        "ascendc_fa_infer", fwdArgs.stream, fwdArgs.block_dim,
-        {quantMode == 1 ? "950/FA3/FAInferDnQuant" : "950/FA3/FAInfer",
-         FA_DFX_IN({"q", q}, {"k", k}, {"v", v}, mask_npu_tensor, {"page_table", page_table},
-                   {"cu_seqlens_q", cu_seqlens_q}, {"cu_seqlens_k", cu_seqlens_k}, {"seqused_q", seqused_q_},
-                   {"seqused_k", seqlens_k}, {"scheduler_metadata", scheduler_metadata_}, {"q_descale", q_descale_},
-                   {"k_descale", k_descale_}, {"v_descale", v_descale_}),
-         FA_DFX_OUT(out, return_softmax_lse ? &softmaxlse : nullptr),
-         FA_DFX_ATTRS({"causal", is_causal},
-                      {"window_size", fa_profile::WindowSize{window_size_left, window_size_right}},
-                      {"softmax_scale", softmax_scale}, {"softcap", softcap}, {"num_splits", num_splits},
-                      {"max_seqlen_q", max_seqlen_q_}, {"max_seqlen_k", max_seqlen_k_},
-                      {"return_softmax_lse", return_softmax_lse})},
-        [fwdArgs, seqused_q_, seqused_k_, q_descale_, k_descale_, v_descale_] { launch_fwd(fwdArgs); });
+    fa_profile::RunAiCore("ascendc_fa_infer", fwdArgs.stream, fwdArgs.block_dim,
+                          {quantMode == 1 ? "950/FA3/FAInferDnQuant" : "950/FA3/FAInfer",
+                           FA_DFX_IN({"q", q}, {"k", k}, {"v", v}, mask_npu_tensor, {"page_table", page_table},
+                                     {"cu_seqlens_q", cu_seqlens_q}, {"cu_seqlens_k", cu_seqlens_k},
+                                     {"seqused_q", seqused_q_}, {"seqused_k", seqlens_k},
+                                     {"scheduler_metadata", scheduler_metadata_}, {"learnable_sink", learnable_sink_},
+                                     {"q_descale", q_descale_}, {"k_descale", k_descale_}, {"v_descale", v_descale_}),
+                           FA_DFX_OUT(out, return_softmax_lse ? &softmaxlse : nullptr),
+                           FA_DFX_ATTRS({"causal", is_causal},
+                                        {"window_size", fa_profile::WindowSize{window_size_left, window_size_right}},
+                                        {"softmax_scale", softmax_scale}, {"softcap", softcap},
+                                        {"num_splits", num_splits}, {"max_seqlen_q", max_seqlen_q_},
+                                        {"max_seqlen_k", max_seqlen_k_}, {"return_softmax_lse", return_softmax_lse})},
+                          [fwdArgs, seqused_q_, seqused_k_, q_descale_, k_descale_, v_descale_, sink_fp32] {
+                              (void)sink_fp32;
+                              launch_fwd(fwdArgs);
+                          });
 
     return {out, softmaxlse};
 }

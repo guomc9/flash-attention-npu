@@ -131,6 +131,11 @@ class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, Elem
         glByteOff_ = glSlotByteOff_[slot];
     }
 
+    __aicore__ inline void SetHasSink(bool hasSink)
+    {
+        hasSink_ = hasSink;
+    }
+
     template <class Resource>
     __aicore__ inline BlockEpilogue(Resource& resource, const fa950_plan::UbPlan& ub, bool enableRescaleSkip_ = false)
     {
@@ -680,8 +685,10 @@ class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, Elem
         if (rowCount == 0U) {
             return;
         }
-        if (hasLseScratch_ && qNBlockSize == 1U && fullyMaskedRowsPerHead == 0U &&
-            (qSeqlen == 0U || (delStartRow == 0 && delEndRow == static_cast<int32_t>(qSeqlen)))) {
+        const bool noMaskedInfOverride =
+            hasSink_ || (fullyMaskedRowsPerHead == 0U &&
+                         (qSeqlen == 0U || (delStartRow == 0 && delEndRow == static_cast<int32_t>(qSeqlen))));
+        if (hasLseScratch_ && qNBlockSize == 1U && noMaskedInfOverride) {
             // The dedicated 256-byte scratch keeps LSE independent of the
             // preceding O DMA: no wait for MTE3_V(4) and no GO aliasing.
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID6);
@@ -696,8 +703,7 @@ class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, Elem
         }
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID4);
         AscendC::PipeBarrier<PIPE_V>();
-        if (qNBlockSize == 1U && fullyMaskedRowsPerHead == 0U &&
-            (qSeqlen == 0U || (delStartRow == 0 && delEndRow == static_cast<int32_t>(qSeqlen)))) {
+        if (qNBlockSize == 1U && noMaskedInfOverride) {
             // A single head's LSE rows are contiguous in GM. Use the output
             // scratch protected by MTE3_V(4), not LM, which the next softmax
             // may overwrite before this DMA completes.
@@ -719,7 +725,7 @@ class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, Elem
                       lmUbTensor32[lmByteOff_ / sizeof(float)].template ReinterpretCast<uint32_t>(),
                       CeilDiv(rowCount, FLOAT_BLOCK_SIZE), AscendC::BrcbRepeatParams(1, 8));
         AscendC::PipeBarrier<PIPE_V>();
-        if (fullyMaskedRowsPerHead != 0U) {
+        if (!hasSink_ && fullyMaskedRowsPerHead != 0U) {
             if (qNBlockSize == 1U) {
                 uint32_t firstLocalS = rowStart % qSBlockSize;
                 if (firstLocalS < fullyMaskedRowsPerHead) {
@@ -748,7 +754,9 @@ class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, Elem
                 }
             }
         }
-        InvalidSwaLseRows(rowStart, rowCount, qSBlockSize, delStartRow, delEndRow, qSeqlen, qSTileStart);
+        if (!hasSink_) {
+            InvalidSwaLseRows(rowStart, rowCount, qSBlockSize, delStartRow, delEndRow, qSeqlen, qSTileStart);
+        }
         AscendC::PipeBarrier<PIPE_V>();
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID4);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID4);
@@ -1405,6 +1413,7 @@ class BlockEpilogue<EpilogueFARescaleO, ElementO_, ElementOTmp_, ElementS_, Elem
     bool enableRescaleSkip{false};
     float vDequantScale_ = 1.0f;
     bool hasLseScratch_ = false;
+    bool hasSink_ = false;
     // OTmp slot of the retained first PV, or -1 when nothing is held.
     int32_t heldFirstBuf_ = -1;
     AscendC::LocalTensor<ElementOTmp> loUbTensor[UB_OTMP_BUF_STAGES];

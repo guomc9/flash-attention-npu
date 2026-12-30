@@ -336,7 +336,16 @@ PYBIND11_MODULE(flash_attn_npu_3_950, m)
 {
     fa_profile::RegisterProfilingCallback();
     m.doc() = "FlashAttention v3 — Ascend 950 backend";
-    m.def("fwd", &mha_fwd, "Forward pass, with KV-cache (Ascend 950)");
+    m.def("fwd", &mha_fwd, "Forward pass, with KV-cache (Ascend 950)", py::arg("q"), py::arg("k"), py::arg("v"),
+          py::arg("k_new"), py::arg("v_new"), py::arg("q_v"), py::arg("out"), py::arg("cu_seqlens_q"),
+          py::arg("cu_seqlens_k"), py::arg("cu_seqlens_k_new"), py::arg("seqused_q"), py::arg("seqused_k"),
+          py::arg("max_seqlen_q"), py::arg("max_seqlen_k"), py::arg("page_table"), py::arg("kv_batch_idx"),
+          py::arg("leftpad_k"), py::arg("rotary_cos"), py::arg("rotary_sin"), py::arg("seqlens_rotary"),
+          py::arg("q_descale"), py::arg("k_descale"), py::arg("v_descale"), py::arg("softmax_scale"),
+          py::arg("is_causal"), py::arg("window_size_left"), py::arg("window_size_right"), py::arg("attention_chunk"),
+          py::arg("softcap"), py::arg("is_rotary_interleaved"), py::arg("scheduler_metadata"), py::arg("num_splits"),
+          py::arg("pack_gqa"), py::arg("sm_margin"), py::arg("return_softmax_lse"), py::arg("layout"),
+          py::arg("learnable_sink") = py::none());
     // Deprecated and no longer maintained.
     m.def("tree_fwd", &fa3_mask::TreeForward950, "Custom-mask forward");
     m.def("get_scheduler_metadata", &get_scheduler_metadata, "Precompute scheduler metadata (tiling) on AICPU",
@@ -368,7 +377,7 @@ PYBIND11_MODULE(flash_attn_npu_3_950, m)
           py::arg("max_seqlen_q"), py::arg("max_seqlen_k"), py::arg("softmax_scale"), py::arg("is_causal"),
           py::arg("window_size_left"), py::arg("window_size_right"), py::arg("softcap"), py::arg("deterministic"),
           py::arg("sm_margin"), py::arg("layout"), py::arg("reuse") = py::none(), py::arg("include_softmax_d") = true,
-          py::arg("upload") = py::none());
+          py::arg("upload") = py::none(), py::arg("sink") = py::none(), py::arg("dsink") = py::none());
     m.def("fwd_combine", &mha_combine, "Combine split attention partial outputs", py::arg("out_partial"),
           py::arg("lse_partial"), py::arg("out") = py::none(), py::arg("out_dtype") = py::none(),
           py::arg("cu_seqlens") = py::none(), py::arg("seqused") = py::none(), py::arg("return_lse") = true);

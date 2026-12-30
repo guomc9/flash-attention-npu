@@ -128,13 +128,17 @@ class BlockEpilogue<EpilogueFAOnlineSoftmaxT<HAS_SOFTCAP_>, OutputType_, Gemm::G
 
     template <class Resource>
     __aicore__ inline BlockEpilogue(Resource& resource, const fa950_plan::UbPlan& ub, float scale, float softcap,
-                                    bool useRescaleThreshold, bool trackMin = true)
+                                    bool useRescaleThreshold, bool trackMin = true, GM_ADDR sink = nullptr)
         : useRescaleThreshold_(useRescaleThreshold), trackRescale(trackMin)
     {
         subBlockIdx_ = AscendC::GetSubBlockIdx();
         scaleValue = scale;
         softcapValue = softcap;
         pStages_ = ub.pStages;
+        if (sink != nullptr) {
+            gSink_.SetGlobalBuffer((__gm__ float*)sink);
+            hasSink_ = true;
+        }
         lsUbTensor = resource.ubBuf.template GetBufferByByte<ElementInput>(ub.s);
         lpUbTensor = resource.ubBuf.template GetBufferByByte<ElementOutput>(ub.p);
         dmUbTensor = resource.ubBuf.template GetBufferByByte<float>(ub.dm);
@@ -175,6 +179,53 @@ class BlockEpilogue<EpilogueFAOnlineSoftmaxT<HAS_SOFTCAP_>, OutputType_, Gemm::G
     __aicore__ inline void SetSegmentRows(uint32_t rows)
     {
         segmentRows_ = rows;
+    }
+
+    __aicore__ inline void SetTaskSink(uint32_t qNStartIdx, bool seedThisTask)
+    {
+        qNStartIdx_ = qNStartIdx;
+        seedSink_ = hasSink_ && seedThisTask;
+    }
+
+    // Seed per-row online softmax state (gm = sink[head], gl = 1.0) in the
+    // active task's statistics slot before tile 0 runs the update path.
+    __aicore__ inline void SeedSinkIntoStats(uint32_t rowStart, uint32_t m, uint32_t qSBlockSize, uint32_t qNBlockSize)
+    {
+        auto gmSlot = gmUbTensor[gmByteOff_ / sizeof(float)];
+        auto glSlot = glUbTensor[glByteOff_ / sizeof(float)];
+        AscendC::Duplicate(glSlot, 1.0f, FLOAT_VECTOR_SIZE);
+        if (qNBlockSize == 1U) {
+            float sinkVal = gSink_.GetValue(qNStartIdx_);
+            AscendC::Duplicate(gmSlot, sinkVal, FLOAT_VECTOR_SIZE);
+            AscendC::PipeBarrier<PIPE_V>();
+            return;
+        }
+        // Merged multi-head task (qNBlockSize > 1): each logical row r maps to
+        // query head qNStartIdx_ + r / qSBlockSize.
+        AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+        uint32_t groupRow = rowStart;
+        uint32_t ubIdx = 0U;
+        uint32_t remaining = m;
+        while (remaining > 0U) {
+            uint32_t headOff = groupRow / qSBlockSize;
+            uint32_t localS = groupRow % qSBlockSize;
+            uint32_t count = qSBlockSize - localS;
+            count = count < remaining ? count : remaining;
+            float sinkVal = gSink_.GetValue(qNStartIdx_ + headOff);
+            for (uint32_t r = 0U; r < count; ++r) {
+                gmSlot.SetValue(ubIdx + r, sinkVal);
+            }
+            groupRow += count;
+            ubIdx += count;
+            remaining -= count;
+        }
+        for (uint32_t r = m; r < FLOAT_VECTOR_SIZE; ++r) {
+            gmSlot.SetValue(r, 0.0f);
+        }
+        AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+        AscendC::PipeBarrier<PIPE_V>();
     }
 
     template <class TensorDst, class TensorSrc>
@@ -285,7 +336,11 @@ class BlockEpilogue<EpilogueFAOnlineSoftmaxT<HAS_SOFTCAP_>, OutputType_, Gemm::G
         // wait QK Fixpipe finsh
         WaitCrossCoreSync<4, PIPE_V>(qkReadyFlag);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(pCopyEventId);
-        if (isFirstKvSTile) {
+        const bool seedTile = (isFirstKvSTile != 0U) && seedSink_;
+        if (seedTile) {
+            SeedSinkIntoStats(rowStart, m, qSBlockSize, qNBlockSize);
+        }
+        if (isFirstKvSTile && !seedTile) {
             if (n > 64) {
                 ComputeScaleAndMax<ElementInput, ElementOutput, false>(
                     sAddr, lastMaxAddr, lastMaxStartAddr, lastMaxStartAddr, pAddr, lastSumAddr, m, nLoops, tailN,
@@ -296,14 +351,15 @@ class BlockEpilogue<EpilogueFAOnlineSoftmaxT<HAS_SOFTCAP_>, OutputType_, Gemm::G
                     nPadding, scaleValue, softcapValue, 128, blockStride, nRound);
             }
         } else {
+            const bool applyThreshold = !seedTile && useRescaleThreshold_;
             if (n > 64) {
                 ComputeScaleAndMax<ElementInput, ElementOutput, true>(
                     sAddr, nowMaxAddr, nowMaxStartAddr, lastMaxStartAddr, pAddr, nowSumAddr, m, nLoops, tailN, nPadding,
-                    scaleValue, softcapValue, 128, blockStride, nRound, useRescaleThreshold_);
+                    scaleValue, softcapValue, 128, blockStride, nRound, applyThreshold);
             } else {
                 ComputeScaleAndMax64<ElementInput, ElementOutput, true>(
                     sAddr, nowMaxAddr, nowMaxStartAddr, lastMaxStartAddr, pAddr, nowSumAddr, m, nLoops, tailN, nPadding,
-                    scaleValue, softcapValue, 128, blockStride, nRound, useRescaleThreshold_);
+                    scaleValue, softcapValue, 128, blockStride, nRound, applyThreshold);
             }
         }
 
@@ -321,9 +377,9 @@ class BlockEpilogue<EpilogueFAOnlineSoftmaxT<HAS_SOFTCAP_>, OutputType_, Gemm::G
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(pCopyEventId);
         // crossCoreSync after PIPE_MTE1 move
         SetCrossCoreSync<4, PIPE_MTE3>(softmaxReadyFlag);
-        if (!isFirstKvSTile) {
+        if (!isFirstKvSTile || seedTile) {
             UpdateExpSumAndExpMax<ElementInput>(lastSumAddr, expMaxUbAddr, lastMaxAddr, nowSumAddr, nowMaxAddr, mLoops,
-                                                tailM, expSkipUbAddr, trackRescale);
+                                                tailM, expSkipUbAddr, trackRescale && !isFirstKvSTile);
         }
         AscendC::PipeBarrier<PIPE_V>();
     }
@@ -380,7 +436,11 @@ class BlockEpilogue<EpilogueFAOnlineSoftmaxT<HAS_SOFTCAP_>, OutputType_, Gemm::G
         __ubuf__ float* expMaxUbAddr = (__ubuf__ float*)dmUbTensor[l1PBufId * DM_UB_GLOBAL_ELEM_NUM].GetPhyAddr();
         WaitCrossCoreSync<4, PIPE_V>(qkReadyFlag);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(P_COPY_EVENT);
-        if (isFirstKvSTile) {
+        const bool seedTile = (isFirstKvSTile != 0U) && seedSink_;
+        if (seedTile) {
+            SeedSinkIntoStats(rowStart, m, qSBlockSize, qNBlockSize);
+        }
+        if (isFirstKvSTile && !seedTile) {
             if (n > 64) {
                 ComputeScaleAndMaxPositions<ElementInput, ElementOutput, false, IsSwa>(
                     sAddr, lastMaxAddr, lastMaxStartAddr, pAddr, lastSumAddr, m, tailN, scaleValue, softcapValue,
@@ -419,9 +479,9 @@ class BlockEpilogue<EpilogueFAOnlineSoftmaxT<HAS_SOFTCAP_>, OutputType_, Gemm::G
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(P_COPY_EVENT);
         // crossCoreSync after PIPE_MTE1 move
         SetCrossCoreSync<4, PIPE_MTE3>(softmaxReadyFlag);
-        if (!isFirstKvSTile) {
+        if (!isFirstKvSTile || seedTile) {
             UpdateExpSumAndExpMax<ElementInput>(lastSumAddr, expMaxUbAddr, lastMaxAddr, nowSumAddr, nowMaxAddr, mLoops,
-                                                tailM, expSkipUbAddr, trackRescale);
+                                                tailM, expSkipUbAddr, trackRescale && !isFirstKvSTile);
         }
         AscendC::PipeBarrier<PIPE_V>();
     }
@@ -623,7 +683,11 @@ class BlockEpilogue<EpilogueFAOnlineSoftmaxT<HAS_SOFTCAP_>, OutputType_, Gemm::G
         // wait QK Fixpipe finsh
         WaitCrossCoreSync<4, PIPE_V>(qkReadyFlag);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ubSBufId + 2);
-        if (isFirstKvSTile) {
+        const bool seedTile = (isFirstKvSTile != 0U) && seedSink_;
+        if (seedTile) {
+            SeedSinkIntoStats(rowStart, m, qSBlockSize, qNBlockSize);
+        }
+        if (isFirstKvSTile && !seedTile) {
             if (n > 64) {
                 ComputeScaleAndMaxCausalPos<ElementInput, ElementOutput, false, IsSwa>(
                     sAddr, lastMaxAddr, lastMaxStartAddr, lastMaxStartAddr, pAddr, lastSumAddr, m, nLoops, tailN,
@@ -636,16 +700,17 @@ class BlockEpilogue<EpilogueFAOnlineSoftmaxT<HAS_SOFTCAP_>, OutputType_, Gemm::G
                     kvSStartIdx, qRow, qSBlockSize, windowLeft, windowRight);
             }
         } else {
+            const float tileThreshold = seedTile ? 0.0f : positionalThreshold;
             if (n > 64) {
                 ComputeScaleAndMaxCausalPos<ElementInput, ElementOutput, true, IsSwa>(
                     sAddr, nowMaxAddr, nowMaxStartAddr, lastMaxStartAddr, pAddr, nowSumAddr, m, nLoops, tailN, nPadding,
-                    scaleValue, softcapValue, 128, blockStride, nRound, positionalThreshold, qTileCenterStart,
-                    kvSStartIdx, qRow, qSBlockSize, windowLeft, windowRight);
+                    scaleValue, softcapValue, 128, blockStride, nRound, tileThreshold, qTileCenterStart, kvSStartIdx,
+                    qRow, qSBlockSize, windowLeft, windowRight);
             } else {
                 ComputeScaleAndMaxCausalPos64<ElementInput, ElementOutput, true, IsSwa>(
                     sAddr, nowMaxAddr, nowMaxStartAddr, lastMaxStartAddr, pAddr, nowSumAddr, m, nLoops, tailN, nPadding,
-                    scaleValue, softcapValue, 128, blockStride, nRound, positionalThreshold, qTileCenterStart,
-                    kvSStartIdx, qRow, qSBlockSize, windowLeft, windowRight);
+                    scaleValue, softcapValue, 128, blockStride, nRound, tileThreshold, qTileCenterStart, kvSStartIdx,
+                    qRow, qSBlockSize, windowLeft, windowRight);
             }
         }
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(ubSBufId);
@@ -662,9 +727,9 @@ class BlockEpilogue<EpilogueFAOnlineSoftmaxT<HAS_SOFTCAP_>, OutputType_, Gemm::G
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ubSBufId + 2);
         // crossCoreSync after PIPE_MTE1 move
         SetCrossCoreSync<4, PIPE_MTE3>(softmaxReadyFlag);
-        if (!isFirstKvSTile) {
+        if (!isFirstKvSTile || seedTile) {
             UpdateExpSumAndExpMax<ElementInput>(lastSumAddr, expMaxUbAddr, lastMaxAddr, nowSumAddr, nowMaxAddr, mLoops,
-                                                tailM, expSkipUbAddr, trackRescale);
+                                                tailM, expSkipUbAddr, trackRescale && !isFirstKvSTile);
         }
         AscendC::PipeBarrier<PIPE_V>();
     }
@@ -712,6 +777,10 @@ class BlockEpilogue<EpilogueFAOnlineSoftmaxT<HAS_SOFTCAP_>, OutputType_, Gemm::G
     AscendC::LocalTensor<float> skipUbTensor;
     uint32_t subBlockIdx_;
     uint32_t pStages_ = fa950_plan::SCORE_STAGES;
+    AscendC::GlobalTensor<float> gSink_;
+    uint32_t qNStartIdx_{0U};
+    bool hasSink_{false};
+    bool seedSink_{false};
 
     enum class MAligendTileNum {
         Zero = 0,

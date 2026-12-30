@@ -76,6 +76,8 @@ struct FAIKernelParams {
     GM_ADDR qDescale = nullptr;
     GM_ADDR kDescale = nullptr;
     GM_ADDR vDescale = nullptr;
+    // Optional FP32 [num_heads] learnable attention sink; nullptr disables it.
+    GM_ADDR sink = nullptr;
 
     // Methods
     __aicore__ inline FAIKernelParams() {}

@@ -368,6 +368,7 @@ def _flash_attn_forward(
     cu_seqlens_q, cu_seqlens_k = (_maybe_contiguous(x) for x in (cu_seqlens_q, cu_seqlens_k))
     seqused_q, seqused_k = (_maybe_contiguous(x) for x in (seqused_q, seqused_k))
     page_table = _maybe_contiguous(page_table)
+    learnable_sink = _full_contiguous(learnable_sink)
     q_descale, k_descale, v_descale = (
         _full_contiguous(x) for x in (q_descale, k_descale, v_descale)
     )
@@ -407,12 +408,7 @@ def _flash_attn_forward(
     return out_t, softmax_lse
 
 
-@_torch_custom_op_wrapper(
-    "flash_attn_npu_4_950_C::_flash_attn_backward_op",
-    mutates_args=("dq", "dk", "dv"),
-    device_types="npu",
-)
-def _flash_attn_backward_op(
+def _flash_attn_backward_op_impl(
     dout: torch.Tensor,
     q: torch.Tensor,
     k: torch.Tensor,
@@ -434,6 +430,8 @@ def _flash_attn_backward_op(
     window_size_right: int,
     softcap: float,
     deterministic: bool,
+    sink: Optional[torch.Tensor] = None,
+    dsink: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     # Same storage detection as forward; retain logical BSND shapes for host/output.
     if cu_seqlens_q is not None:
@@ -443,6 +441,7 @@ def _flash_attn_backward_op(
 
     dout, q, k, v, out = [x.contiguous() if x.stride(-1) != 1 else x for x in (dout, q, k, v, out)]
     softmax_lse = softmax_lse.contiguous()
+    sink = _full_contiguous(sink)
     _dq, _dk, _dv, softmax_d = flash_attn_npu_4_950.bwd(
         dout,
         q,
@@ -467,12 +466,25 @@ def _flash_attn_backward_op(
         deterministic,
         0,  # sm_margin
         layout,
+        sink=sink,
+        dsink=dsink,
     )
     return softmax_d
 
 
-@_torch_register_fake_wrapper("flash_attn_npu_4_950_C::_flash_attn_backward_op")
-def _flash_attn_backward_op_fake(
+_flash_attn_backward_op = _torch_custom_op_wrapper(
+    "flash_attn_npu_4_950_C::_flash_attn_backward_op",
+    mutates_args=("dq", "dk", "dv"),
+    device_types="npu",
+)(_flash_attn_backward_op_impl)
+
+
+@_torch_custom_op_wrapper(
+    "flash_attn_npu_4_950_C::_flash_attn_backward_with_dsink_op",
+    mutates_args=("dq", "dk", "dv", "dsink"),
+    device_types="npu",
+)
+def _flash_attn_backward_with_dsink_op(
     dout: torch.Tensor,
     q: torch.Tensor,
     k: torch.Tensor,
@@ -481,6 +493,8 @@ def _flash_attn_backward_op_fake(
     softmax_lse: torch.Tensor,
     cu_seqlens_q: Optional[torch.Tensor],
     cu_seqlens_k: Optional[torch.Tensor],
+    seqused_q: Optional[torch.Tensor],
+    seqused_k: Optional[torch.Tensor],
     max_seqlen_q: Optional[int],
     max_seqlen_k: Optional[int],
     dq: torch.Tensor,
@@ -492,21 +506,94 @@ def _flash_attn_backward_op_fake(
     window_size_right: int,
     softcap: float,
     deterministic: bool,
+    sink: torch.Tensor,
+    dsink: torch.Tensor,
 ) -> torch.Tensor:
-    """Metadata-only fake for V4 A2 backward_op. Returns softmax_d; mutates dq/dk/dv."""
+    return _flash_attn_backward_op_impl(
+        dout,
+        q,
+        k,
+        v,
+        out,
+        softmax_lse,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        seqused_q,
+        seqused_k,
+        max_seqlen_q,
+        max_seqlen_k,
+        dq,
+        dk,
+        dv,
+        softmax_scale,
+        causal,
+        window_size_left,
+        window_size_right,
+        softcap,
+        deterministic,
+        sink,
+        dsink,
+    )
+
+
+@_torch_register_fake_wrapper("flash_attn_npu_4_950_C::_flash_attn_backward_with_dsink_op")
+@_torch_register_fake_wrapper("flash_attn_npu_4_950_C::_flash_attn_backward_op")
+def _flash_attn_backward_op_fake(
+    dout: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    out: torch.Tensor,
+    softmax_lse: torch.Tensor,
+    cu_seqlens_q: Optional[torch.Tensor],
+    cu_seqlens_k: Optional[torch.Tensor],
+    seqused_q: Optional[torch.Tensor],
+    seqused_k: Optional[torch.Tensor],
+    max_seqlen_q: Optional[int],
+    max_seqlen_k: Optional[int],
+    dq: torch.Tensor,
+    dk: torch.Tensor,
+    dv: torch.Tensor,
+    softmax_scale: Optional[float],
+    causal: bool,
+    window_size_left: int,
+    window_size_right: int,
+    softcap: float,
+    deterministic: bool,
+    sink: Optional[torch.Tensor] = None,
+    dsink: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Return softmax_d metadata for the Ascend 950 backward op."""
+    del (
+        dout,
+        k,
+        v,
+        out,
+        softmax_lse,
+        cu_seqlens_k,
+        seqused_q,
+        seqused_k,
+        max_seqlen_q,
+        max_seqlen_k,
+        dq,
+        dk,
+        dv,
+        softmax_scale,
+        causal,
+        window_size_left,
+        window_size_right,
+        softcap,
+        deterministic,
+        sink,
+        dsink,
+    )
     is_varlen_q = cu_seqlens_q is not None
     if is_varlen_q:
-        batch_size = cu_seqlens_q.shape[0] - 1
-        nheads = q.shape[1]
-        # Real mha_bwd always allocates (batch, nheads, max_seqlen_q).
-        seqlen_q = max_seqlen_q
-    else:
-        batch_size = q.shape[0]
-        nheads = q.shape[2]
-        seqlen_q = q.shape[1]
-
-    softmax_d = torch.empty((batch_size, nheads, seqlen_q), dtype=torch.float32, device=q.device)
-    return softmax_d
+        return torch.empty((q.shape[1], q.shape[0]), dtype=torch.float32, device=q.device)
+    batch_size = q.shape[0]
+    nheads = q.shape[2]
+    seqlen_q = q.shape[1]
+    return torch.empty((batch_size, nheads, seqlen_q), dtype=torch.float32, device=q.device)
 
 
 def _flash_attn_backward(
@@ -543,6 +630,7 @@ def _flash_attn_backward(
     gather_kv_indices: Optional[torch.Tensor] = None,
     learnable_sink: Optional[torch.Tensor] = None,
     pack_gqa: bool = False,
+    dsink: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     del dlse
 
@@ -558,7 +646,6 @@ def _flash_attn_backward(
     assert qv is None, "flash_attn_npu_v4 950 bwd does not support qv"
     assert page_table is None, "flash_attn_npu_v4 950 bwd does not support page_table"
     assert gather_kv_indices is None, "flash_attn_npu_v4 950 bwd does not support gather_kv_indices"
-    assert learnable_sink is None, "flash_attn_npu_v4 950 bwd does not support learnable_sink"
 
     # Keep logical BSND/TND shapes, including views backed by BNSD storage.
     # Layout detection and strided input addressing are handled by the backend.
@@ -597,29 +684,60 @@ def _flash_attn_backward(
         q_kernel, k_kernel, v_kernel, out_kernel, dout_kernel = q, k, v, out, dout
         dq_kernel, dk_kernel, dv_kernel = dq, dk, dv
 
-    _flash_attn_backward_op(
-        dout_kernel,
-        q_kernel,
-        k_kernel,
-        v_kernel,
-        out_kernel,
-        lse,
-        cu_seqlens_q,
-        cu_seqlens_k,
-        seqused_q_c,
-        seqused_k_c,
-        max_seqlen_q,
-        max_seqlen_k,
-        dq_kernel,
-        dk_kernel,
-        dv_kernel,
-        softmax_scale,
-        causal,
-        _window_to_npu(window_size_left),
-        _window_to_npu(window_size_right),
-        softcap,
-        deterministic,
-    )
+    if dsink is not None:
+        if learnable_sink is None:
+            raise ValueError("mha_bwd: dsink requires sink")
+        _flash_attn_backward_with_dsink_op(
+            dout_kernel,
+            q_kernel,
+            k_kernel,
+            v_kernel,
+            out_kernel,
+            lse,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            seqused_q_c,
+            seqused_k_c,
+            max_seqlen_q,
+            max_seqlen_k,
+            dq_kernel,
+            dk_kernel,
+            dv_kernel,
+            softmax_scale,
+            causal,
+            _window_to_npu(window_size_left),
+            _window_to_npu(window_size_right),
+            softcap,
+            deterministic,
+            learnable_sink,
+            dsink,
+        )
+    else:
+        _flash_attn_backward_op(
+            dout_kernel,
+            q_kernel,
+            k_kernel,
+            v_kernel,
+            out_kernel,
+            lse,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            seqused_q_c,
+            seqused_k_c,
+            max_seqlen_q,
+            max_seqlen_k,
+            dq_kernel,
+            dk_kernel,
+            dv_kernel,
+            softmax_scale,
+            causal,
+            _window_to_npu(window_size_left),
+            _window_to_npu(window_size_right),
+            softcap,
+            deterministic,
+            learnable_sink,
+            None,
+        )
     if pad_heads:
         dq.copy_(dq_kernel[..., :qk_head_dim])
         dk.copy_(dk_kernel[..., :qk_head_dim])
@@ -673,6 +791,7 @@ class FlashAttnFunc(torch.autograd.Function):
         batch_size = q.shape[0]
         seqlen_k = k.shape[1]
 
+        backward_qkv = (q, k, v)
         layout, q, k, v, out_transposed = _detect_layout(q, k, v, None, None)
 
         seqused_k = torch.full(
@@ -713,7 +832,7 @@ class FlashAttnFunc(torch.autograd.Function):
             v_descale,
         )
 
-        ctx.save_for_backward(q, k, v, out, softmax_lse)
+        ctx.save_for_backward(*backward_qkv, out, softmax_lse, learnable_sink)
         ctx.softmax_scale = softmax_scale
         ctx.causal = causal
         ctx.window_size = window_size
@@ -723,7 +842,6 @@ class FlashAttnFunc(torch.autograd.Function):
         ctx.pack_gqa = pack_gqa
         ctx.qv = qv
         ctx.gather_kv_indices = gather_kv_indices
-        ctx.learnable_sink = learnable_sink
         ctx.score_mod = score_mod
         ctx.score_mod_bwd = score_mod_bwd
         ctx.mask_mod = mask_mod
@@ -737,13 +855,29 @@ class FlashAttnFunc(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dout, *args):
-        q, k, v, out, softmax_lse = ctx.saved_tensors
+        q, k, v, out, softmax_lse, learnable_sink = ctx.saved_tensors
+        dlse = args[0] if ctx.return_lse and len(args) > 0 else None
+        if dlse is not None and torch.is_tensor(dlse) and float(dlse.detach().abs().sum()) == 0.0:
+            dlse = None
+        if dlse is not None and learnable_sink is not None:
+            raise NotImplementedError(
+                "Ascend950 FA4 backward with learnable_sink does not support LSE gradients"
+            )
         win_l, win_r = ctx.window_size
         if win_l is not None and win_l < 0:
             win_l = None
         if win_r is not None and win_r < 0:
             win_r = None
 
+        dsink = (
+            torch.empty(
+                learnable_sink.shape,
+                dtype=learnable_sink.dtype,
+                device=learnable_sink.device,
+            )
+            if learnable_sink is not None and ctx.needs_input_grad[8]
+            else None
+        )
         dq, dk, dv = _flash_attn_backward(
             q,
             k,
@@ -773,9 +907,10 @@ class FlashAttnFunc(torch.autograd.Function):
             qv=ctx.qv,
             page_table=None,
             gather_kv_indices=ctx.gather_kv_indices,
-            learnable_sink=ctx.learnable_sink,
+            learnable_sink=learnable_sink,
+            dsink=dsink,
         )
-        return (
+        gradients = (
             dq,
             dk,
             dv,
@@ -784,7 +919,7 @@ class FlashAttnFunc(torch.autograd.Function):
             None,  # softmax_scale
             None,  # causal
             None,  # window_size
-            None,  # learnable_sink
+            dsink,  # learnable_sink
             None,  # softcap
             None,  # num_splits
             None,  # pack_gqa
@@ -801,6 +936,7 @@ class FlashAttnFunc(torch.autograd.Function):
             None,  # k_descale
             None,  # v_descale
         )
+        return gradients[: len(ctx.needs_input_grad)]
 
 
 class FlashAttnVarlenFunc(torch.autograd.Function):
@@ -915,6 +1051,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             cu_seqlens_k,
             _full_contiguous(seqused_q),
             _full_contiguous(seqused_k),
+            learnable_sink,
         )
         ctx.max_seqlen_q = max_seqlen_q
         ctx.max_seqlen_k = max_seqlen_k
@@ -928,7 +1065,6 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         ctx.qv = qv
         ctx.page_table = page_table
         ctx.gather_kv_indices = gather_kv_indices
-        ctx.learnable_sink = learnable_sink
         ctx.score_mod = score_mod
         ctx.score_mod_bwd = score_mod_bwd
         ctx.mask_mod = mask_mod
@@ -940,15 +1076,40 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dout, *args):
-        q, k, v, out, softmax_lse, cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k = (
-            ctx.saved_tensors
-        )
+        (
+            q,
+            k,
+            v,
+            out,
+            softmax_lse,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            seqused_q,
+            seqused_k,
+            learnable_sink,
+        ) = ctx.saved_tensors
+        dlse = args[0] if ctx.return_lse and len(args) > 0 else None
+        if dlse is not None and torch.is_tensor(dlse) and float(dlse.detach().abs().sum()) == 0.0:
+            dlse = None
+        if dlse is not None and learnable_sink is not None:
+            raise NotImplementedError(
+                "Ascend950 FA4 varlen backward with learnable_sink does not support LSE gradients"
+            )
         win_l, win_r = ctx.window_size
         if win_l is not None and win_l < 0:
             win_l = None
         if win_r is not None and win_r < 0:
             win_r = None
 
+        dsink = (
+            torch.empty(
+                learnable_sink.shape,
+                dtype=learnable_sink.dtype,
+                device=learnable_sink.device,
+            )
+            if learnable_sink is not None and ctx.needs_input_grad[16]
+            else None
+        )
         dq, dk, dv = _flash_attn_backward(
             q,
             k,
@@ -978,9 +1139,10 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             qv=ctx.qv,
             page_table=ctx.page_table,
             gather_kv_indices=ctx.gather_kv_indices,
-            learnable_sink=ctx.learnable_sink,
+            learnable_sink=learnable_sink,
+            dsink=dsink,
         )
-        return (
+        gradients = (
             dq,
             dk,
             dv,
@@ -997,7 +1159,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             None,  # softmax_scale
             None,  # causal
             None,  # window_size
-            None,  # learnable_sink
+            dsink,  # learnable_sink
             None,  # softcap
             None,  # num_splits
             None,  # pack_gqa
@@ -1011,7 +1173,11 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             None,  # return_lse
             None,  # scheduler_metadata
             None,  # disable_scheduler_metadata
+            None,  # q_descale
+            None,  # k_descale
+            None,  # v_descale
         )
+        return gradients[: len(ctx.needs_input_grad)]
 
 
 class TensorwiseScales(NamedTuple):

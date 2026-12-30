@@ -695,7 +695,7 @@ class BishengBuildExt(build_ext):
         sources = {ext.name: [*ext.sources, *generated[dirs[ext.name]]] for ext in self.extensions}
         if "flash_attn_npu_4_950" in sources:
             sources["flash_attn_npu_4_950"].extend(shared)
-        return sources, {*shared, ascend950_d512_bwd}
+        return sources, {*shared, ascend950_d512_bwd, ascend950_sink_bwd}
 
     def _shared_dir(self, ext):
         flags = self._get_toolchains(ext)["shared_backward"][1]
@@ -955,12 +955,13 @@ src_ascend910_v3.append(os.path.join(tree_dir, "ascend910", "tree_dispatch.cpp")
 ascend950_v3_dir = os.path.join(this_dir, "csrc/ascend950/flash_attn_npu_3")
 ascend950_bwd_entry = os.path.join(ascend950_v3_dir, "fag_bwd_dispatch_entry.cpp")
 ascend950_d512_bwd = os.path.join(ascend950_v3_dir, "fag_bwd_d512_partial.cpp")
+ascend950_sink_bwd = os.path.join(ascend950_v3_dir, "fag_bwd_sink.cpp")
 src_ascend950_v3 = glob.glob(os.path.join(ascend950_v3_dir, "flash_api.cpp"))
 # ASC TU: AICPU metadata launch shim (host TU must not use <<<>>>).
 src_ascend950_v3 += glob.glob(
     os.path.join(this_dir, "csrc/ascend950/flash_attn_npu_3", "aicpu_launch.cpp"), recursive=True
 )
-src_ascend950_v3 += [ascend950_bwd_entry, ascend950_d512_bwd]
+src_ascend950_v3 += [ascend950_bwd_entry, ascend950_d512_bwd, ascend950_sink_bwd]
 # Standalone split-attention combine (fwd_combine) kernel.
 src_ascend950_v3 += glob.glob(
     os.path.join(this_dir, "csrc/ascend950/flash_attn_npu_3", "combine_kernel.cpp"), recursive=True
@@ -985,7 +986,7 @@ src_ascend950_v4 = glob.glob(
 src_ascend950_v4 += glob.glob(
     os.path.join(this_dir, "csrc/ascend950/flash_attn_npu_4", "aicpu_launch.cpp"), recursive=True
 )
-src_ascend950_v4 += [ascend950_bwd_entry, ascend950_d512_bwd]
+src_ascend950_v4 += [ascend950_bwd_entry, ascend950_d512_bwd, ascend950_sink_bwd]
 # Standalone split-attention combine (fwd_combine) kernel.
 src_ascend950_v4 += glob.glob(
     os.path.join(this_dir, "csrc/ascend950/flash_attn_npu_4", "combine_kernel.cpp"), recursive=True
